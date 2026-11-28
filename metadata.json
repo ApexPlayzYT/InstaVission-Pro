@@ -1,0 +1,6 @@
+{
+  "name": "InstaVission Pro",
+  "description": "Creative social media app with reels, stories, posts, 1-on-1 chat, and AI safety moderation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

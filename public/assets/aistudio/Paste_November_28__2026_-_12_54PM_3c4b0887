@@ -1,0 +1,3127 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_storage/firebase_storage.dart';
+import 'package:video_player/video_player.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:http/http.dart' as http;
+
+enum CreateContentType { post, reel, story }
+
+enum EngagementItemType { reel, post }
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp();
+  runApp(const InstaVissionProApp());
+}
+
+// ---------------- APP THEME & ENTRY ----------------
+class InstaVissionProApp extends StatelessWidget {
+  const InstaVissionProApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'InstaVission Pro',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData.dark().copyWith(
+        scaffoldBackgroundColor: const Color(0xFF0A0E17),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFF00F5D4),
+          secondary: Color(0xFFFF007F),
+          surface: Color(0xFF101624),
+        ),
+        appBarTheme: const AppBarTheme(
+          backgroundColor: Color(0xFF0A0E17),
+          foregroundColor: Colors.white,
+          elevation: 0,
+        ),
+      ),
+      home: const SplashScreen(),
+      routes: {
+        '/auth': (context) => const AuthScreen(),
+        '/home': (context) => const MainNavigationShell(),
+      },
+    );
+  }
+}
+
+// ---------------- MODERATION & SHARED SERVICES ----------------
+class ModerationService {
+  ModerationService._();
+
+  // Production mein Sightengine keys backend/Cloud Function mein rakho
+  static const String _sightengineUser = 'YOUR_SIGHTENGINE_API_USER';
+  static const String _sightengineSecret = 'YOUR_SIGHTENGINE_API_SECRET';
+
+  static const List<String> _blockedWords = [
+    'abuse',
+    'gaali',
+    'idiot',
+    'stupid',
+    'fuck',
+    'shit',
+    'bitch',
+    'bastard',
+  ];
+
+  static String? validateText(String text, {int maxLength = 300, String fieldName = 'Text'}) {
+    final trimmed = text.trim();
+    if (trimmed.length > maxLength) {
+      return '$fieldName must be $maxLength characters or fewer.';
+    }
+    final lower = trimmed.toLowerCase();
+    for (final word in _blockedWords) {
+      if (RegExp(r'\b' + RegExp.escape(word) + r'\b').hasMatch(lower) ||
+          lower.contains(word)) {
+        return 'Abusive language is not allowed in $fieldName.';
+      }
+    }
+    return null;
+  }
+
+  static Future<bool> isImageSafeWithAI(File file) async {
+    if (_sightengineUser == 'YOUR_SIGHTENGINE_API_USER' ||
+        _sightengineSecret == 'YOUR_SIGHTENGINE_API_SECRET') {
+      return true;
+    }
+
+    final uri = Uri.parse('https://api.sightengine.com/1.0/check.json');
+    final request = http.MultipartRequest('POST', uri)
+      ..fields['models'] = 'nudity-2.1'
+      ..fields['api_user'] = _sightengineUser
+      ..fields['api_secret'] = _sightengineSecret
+      ..files.add(await http.MultipartFile.fromPath('media', file.path));
+
+    final streamed = await request.send();
+    final body = await streamed.stream.bytesToString();
+    if (streamed.statusCode != 200) {
+      throw Exception('AI moderation failed (${streamed.statusCode}).');
+    }
+
+    final decoded = jsonDecode(body) as Map<String, dynamic>;
+    if (decoded['status'] != 'success') {
+      throw Exception('AI moderation error.');
+    }
+
+    final nudity = (decoded['nudity'] as Map<String, dynamic>?) ?? {};
+    final maxScore = [
+      ((nudity['sexual_activity'] as num?) ?? 0).toDouble(),
+      ((nudity['sexual_display'] as num?) ?? 0).toDouble(),
+      ((nudity['erotica'] as num?) ?? 0).toDouble(),
+    ].reduce((a, b) => a > b ? a : b);
+
+    return maxScore < 0.5;
+  }
+}
+
+class FollowService {
+  FollowService._();
+  static final FollowService instance = FollowService._();
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+
+  Future<void> toggleFollow({
+    required String currentUserId,
+    required String targetUserId,
+    required bool currentlyFollowing,
+  }) async {
+    if (currentUserId.isEmpty ||
+        targetUserId.isEmpty ||
+        currentUserId == targetUserId) {
+      return;
+    }
+
+    final currentRef = _firestore.collection('users').doc(currentUserId);
+    final targetRef = _firestore.collection('users').doc(targetUserId);
+    final batch = _firestore.batch();
+
+    if (currentlyFollowing) {
+      batch.set(
+        currentRef,
+        {
+          'following': FieldValue.arrayRemove([targetUserId]),
+          'followingCount': FieldValue.increment(-1),
+        },
+        SetOptions(merge: true),
+      );
+      batch.set(
+        targetRef,
+        {
+          'followers': FieldValue.arrayRemove([currentUserId]),
+          'followersCount': FieldValue.increment(-1),
+        },
+        SetOptions(merge: true),
+      );
+    } else {
+      batch.set(
+        currentRef,
+        {
+          'following': FieldValue.arrayUnion([targetUserId]),
+          'followingCount': FieldValue.increment(1),
+        },
+        SetOptions(merge: true),
+      );
+      batch.set(
+        targetRef,
+        {
+          'followers': FieldValue.arrayUnion([currentUserId]),
+          'followersCount': FieldValue.increment(1),
+        },
+        SetOptions(merge: true),
+      );
+    }
+
+    await batch.commit();
+  }
+}
+
+class SocialEngagementService {
+  SocialEngagementService._();
+  static final SocialEngagementService instance = SocialEngagementService._();
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+
+  String _col(EngagementItemType type) =>
+      type == EngagementItemType.reel ? 'reels' : 'posts';
+
+  Future<void> toggleLike({
+    required EngagementItemType type,
+    required String itemId,
+    required String userId,
+    required List<dynamic> currentLikes,
+    String? category,
+  }) async {
+    if (userId.isEmpty || itemId.isEmpty) return;
+    final alreadyLiked = currentLikes.contains(userId);
+    await _firestore.collection(_col(type)).doc(itemId).set(
+      {
+        'likes': alreadyLiked
+            ? FieldValue.arrayRemove([userId])
+            : FieldValue.arrayUnion([userId]),
+      },
+      SetOptions(merge: true),
+    );
+
+    if (!alreadyLiked &&
+        type == EngagementItemType.reel &&
+        category != null &&
+        category.trim().isNotEmpty) {
+      await _firestore.collection('users').doc(userId).set(
+        {
+          'likedCategories': FieldValue.arrayUnion([category.trim()]),
+        },
+        SetOptions(merge: true),
+      );
+    }
+  }
+
+  Future<void> toggleRepost({
+    required String reelId,
+    required Map<String, dynamic> reelData,
+    required String userId,
+    required List<dynamic> currentReposts,
+  }) async {
+    if (userId.isEmpty || reelId.isEmpty) return;
+    final alreadyReposted = currentReposts.contains(userId);
+    final reelRef = _firestore.collection('reels').doc(reelId);
+    final userRepostRef =
+        _firestore.collection('users').doc(userId).collection('reposts').doc(reelId);
+
+    final batch = _firestore.batch();
+    if (alreadyReposted) {
+      batch.set(
+        reelRef,
+        {
+          'reposts': FieldValue.arrayRemove([userId]),
+        },
+        SetOptions(merge: true),
+      );
+      batch.delete(userRepostRef);
+    } else {
+      batch.set(
+        reelRef,
+        {
+          'reposts': FieldValue.arrayUnion([userId]),
+        },
+        SetOptions(merge: true),
+      );
+      batch.set(userRepostRef, {
+        'reelId': reelId,
+        'videoUrl': reelData['videoUrl'] ?? '',
+        'caption': reelData['caption'] ?? '',
+        'category': reelData['category'] ?? 'General',
+        'creatorId': reelData['creatorId'] ?? '',
+        'creatorUsername': reelData['creatorUsername'] ?? 'creator',
+        'repostedAt': FieldValue.serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  }
+
+  Future<String?> addComment({
+    required EngagementItemType type,
+    required String itemId,
+    required String userId,
+    required String rawText,
+  }) async {
+    final trimmed = rawText.trim();
+    if (trimmed.isEmpty) return 'Write a comment before posting.';
+    final err = ModerationService.validateText(
+      trimmed,
+      maxLength: 300,
+      fieldName: 'comments',
+    );
+    if (err != null) return err;
+
+    String username = userId;
+    String photoUrl = '';
+    try {
+      final doc = await _firestore.collection('users').doc(userId).get();
+      final data = doc.data();
+      if (data != null) {
+        username = (data['username'] as String?) ?? username;
+        photoUrl = (data['photoUrl'] as String?) ?? '';
+      }
+    } catch (_) {}
+
+    final parentRef = _firestore.collection(_col(type)).doc(itemId);
+    final commentRef = parentRef.collection('comments').doc();
+    final batch = _firestore.batch();
+    batch.set(commentRef, {
+      'userId': userId,
+      'username': username,
+      'photoUrl': photoUrl,
+      'text': trimmed,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    batch.set(
+      parentRef,
+      {'commentsCount': FieldValue.increment(1)},
+      SetOptions(merge: true),
+    );
+    await batch.commit();
+    return null;
+  }
+}
+
+// ---------------- SPLASH SCREEN ----------------
+class SplashScreen extends StatefulWidget {
+  const SplashScreen({super.key});
+
+  @override
+  State<SplashScreen> createState() => _SplashScreenState();
+}
+
+class _SplashScreenState extends State<SplashScreen>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _scale;
+  late final Animation<double> _fade;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+    );
+    _fade = CurvedAnimation(parent: _controller, curve: Curves.easeIn);
+    _scale = Tween<double>(begin: 0.88, end: 1.0).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeOutBack),
+    );
+    _controller.forward();
+    _timer = Timer(const Duration(seconds: 3), _routeNext);
+  }
+
+  void _routeNext() {
+    if (!mounted) return;
+    final nextRoute =
+        FirebaseAuth.instance.currentUser != null ? '/home' : '/auth';
+    Navigator.pushReplacementNamed(context, nextRoute);
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF0A0E17),
+      body: Center(
+        child: FadeTransition(
+          opacity: _fade,
+          child: ScaleTransition(
+            scale: _scale,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 112,
+                  height: 112,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(32),
+                    gradient: const LinearGradient(
+                      colors: [
+                        Color(0xFF00F5D4),
+                        Color(0xFF3A86FF),
+                        Color(0xFFFF007F),
+                      ],
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFF00F5D4).withValues(alpha: 0.35),
+                        blurRadius: 24,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: const Icon(
+                    Icons.camera_enhance_rounded,
+                    size: 58,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(height: 24),
+                const Text(
+                  'InstaVission Pro',
+                  style: TextStyle(
+                    fontSize: 30,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 1.4,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Creative Reels • Stories • Chat',
+                  style: TextStyle(
+                    fontSize: 13,
+                    letterSpacing: 1.1,
+                    color: Color(0xFF00F5D4),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- AUTH SCREEN (EMAIL + OTP / PASSWORD) ----------------
+class AuthScreen extends StatefulWidget {
+  const AuthScreen({super.key});
+
+  @override
+  State<AuthScreen> createState() => _AuthScreenState();
+}
+
+class _AuthScreenState extends State<AuthScreen> {
+  final FirebaseAuth _auth = FirebaseAuth.instance;
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+
+  final TextEditingController _usernameController = TextEditingController();
+  final TextEditingController _emailController = TextEditingController();
+  final TextEditingController _passwordController = TextEditingController();
+  final TextEditingController _otpController = TextEditingController();
+
+  bool _isRegisterMode = true;
+  bool _otpSent = false;
+  bool _isLoading = false;
+  String? _generatedOtp;
+
+  @override
+  void dispose() {
+    _usernameController.dispose();
+    _emailController.dispose();
+    _passwordController.dispose();
+    _otpController.dispose();
+    super.dispose();
+  }
+
+  void _snack(String msg, {bool error = true}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        backgroundColor: error ? Colors.redAccent : Colors.teal.shade700,
+      ),
+    );
+  }
+
+  String? _validateCredentials({required bool requireUsername}) {
+    final email = _emailController.text.trim();
+    final pass = _passwordController.text;
+    final user = _usernameController.text.trim();
+
+    if (requireUsername) {
+      if (user.isEmpty || user.length > 14) {
+        return 'Username must be 1 to 14 characters.';
+      }
+      if (!RegExp(r'^[a-zA-Z0-9._]+$').hasMatch(user)) {
+        return 'Username can only use letters, numbers, . and _.';
+      }
+      final abuseErr = ModerationService.validateText(
+        user,
+        maxLength: 14,
+        fieldName: 'username',
+      );
+      if (abuseErr != null) return abuseErr;
+    }
+
+    if (!email.contains('@') || !email.contains('.')) {
+      return 'Enter a valid email address.';
+    }
+    if (pass.length < 6 || pass.length > 12) {
+      return 'Password must be 6 to 12 characters.';
+    }
+    return null;
+  }
+
+  Future<void> _sendOtp() async {
+    final err = _validateCredentials(requireUsername: true);
+    if (err != null) {
+      _snack(err);
+      return;
+    }
+
+    setState(() => _isLoading = true);
+    try {
+      final usernameLower = _usernameController.text.trim().toLowerCase();
+      final existing = await _firestore
+          .collection('users')
+          .where('usernameLower', isEqualTo: usernameLower)
+          .limit(1)
+          .get();
+      if (existing.docs.isNotEmpty) {
+        _snack('Username already taken. Choose another.');
+        return;
+      }
+
+      // Demo OTP code shown in snackbar; connect email/SMS OTP gateway in production
+      final code = (100000 + (DateTime.now().millisecondsSinceEpoch % 900000))
+          .toString();
+      setState(() {
+        _generatedOtp = code;
+        _otpSent = true;
+      });
+      _snack('OTP sent: $code', error: false);
+    } catch (e) {
+      _snack('Could not send OTP: $e');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _completeRegistration() async {
+    final err = _validateCredentials(requireUsername: true);
+    if (err != null) {
+      _snack(err);
+      return;
+    }
+    if (_otpController.text.trim() != _generatedOtp) {
+      _snack('Invalid OTP code.');
+      return;
+    }
+
+    setState(() => _isLoading = true);
+    try {
+      final cred = await _auth.createUserWithEmailAndPassword(
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
+      );
+      final uid = cred.user!.uid;
+      final username = _usernameController.text.trim();
+
+      await _firestore.collection('users').doc(uid).set({
+        'uid': uid,
+        'username': username,
+        'usernameLower': username.toLowerCase(),
+        'email': _emailController.text.trim(),
+        'bio': '',
+        'photoUrl': '',
+        'followers': <String>[],
+        'following': <String>[],
+        'followersCount': 0,
+        'followingCount': 0,
+        'postsCount': 0,
+        'likedCategories': <String>[],
+        'createdAt': FieldValue.serverTimestamp(),
+      });
+
+      if (!mounted) return;
+      Navigator.pushReplacementNamed(context, '/home');
+    } catch (e) {
+      _snack('Registration failed: $e');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<void> _login() async {
+    final err = _validateCredentials(requireUsername: false);
+    if (err != null) {
+      _snack(err);
+      return;
+    }
+
+    setState(() => _isLoading = true);
+    try {
+      await _auth.signInWithEmailAndPassword(
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
+      );
+      if (!mounted) return;
+      Navigator.pushReplacementNamed(context, '/home');
+    } catch (e) {
+      _snack('Login failed: $e');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF0A0E17),
+      appBar: AppBar(
+        title: Text(_isRegisterMode ? 'Create Account' : 'Sign In'),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'InstaVission Pro',
+              style: TextStyle(
+                fontSize: 26,
+                fontWeight: FontWeight.bold,
+                color: Color(0xFF00F5D4),
+              ),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Family-friendly community • Username max 14 • Password max 12',
+              style: TextStyle(color: Colors.white60, fontSize: 12),
+            ),
+            const SizedBox(height: 24),
+            if (_isRegisterMode) ...[
+              TextField(
+                controller: _usernameController,
+                maxLength: 14,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  labelText: 'Username (max 14 chars)',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+              const SizedBox(height: 14),
+            ],
+            TextField(
+              controller: _emailController,
+              keyboardType: TextInputType.emailAddress,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Email',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _passwordController,
+              obscureText: true,
+              maxLength: 12,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Password (6-12 chars)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_isRegisterMode && _otpSent) ...[
+              const SizedBox(height: 14),
+              TextField(
+                controller: _otpController,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                style: const TextStyle(color: Colors.white),
+                decoration: const InputDecoration(
+                  labelText: 'Enter 6-digit OTP',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+            const SizedBox(height: 20),
+            ElevatedButton(
+              onPressed: _isLoading
+                  ? null
+                  : (_isRegisterMode
+                      ? (_otpSent ? _completeRegistration : _sendOtp)
+                      : _login),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF00F5D4),
+                foregroundColor: Colors.black,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: _isLoading
+                  ? const SizedBox(
+                      height: 20,
+                      width: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.black,
+                      ),
+                    )
+                  : Text(
+                      _isRegisterMode
+                          ? (_otpSent ? 'Verify OTP & Register' : 'Send OTP')
+                          : 'Login',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+            ),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: () {
+                setState(() {
+                  _isRegisterMode = !_isRegisterMode;
+                  _otpSent = false;
+                });
+              },
+              child: Text(
+                _isRegisterMode
+                    ? 'Already have an account? Login'
+                    : 'New to InstaVission Pro? Register',
+                style: const TextStyle(color: Color(0xFF00F5D4)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- MAIN NAVIGATION SHELL ----------------
+class MainNavigationShell extends StatefulWidget {
+  const MainNavigationShell({super.key});
+
+  @override
+  State<MainNavigationShell> createState() => _MainNavigationShellState();
+}
+
+class _MainNavigationShellState extends State<MainNavigationShell> {
+  int _selectedIndex = 0;
+  CreateContentType _createInitialType = CreateContentType.post;
+
+  void _openCreateWithType(CreateContentType type) {
+    setState(() {
+      _createInitialType = type;
+      _selectedIndex = 2;
+    });
+  }
+
+  void _openReelsTab(String reelId, Map<String, dynamic> reelData) {
+    setState(() {
+      _selectedIndex = 1;
+    });
+  }
+
+  void _afterUploadSwitchTab() {
+    setState(() {
+      _selectedIndex = _createInitialType == CreateContentType.reel ? 1 : 0;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = <Widget>[
+      HomeScreen(
+        onAddStoryTap: () => _openCreateWithType(CreateContentType.story),
+        onOpenFullReel: _openReelsTab,
+      ),
+      const ReelsScreen(),
+      CreateContentScreen(
+        key: ValueKey<CreateContentType>(_createInitialType),
+        initialType: _createInitialType,
+        onUploadComplete: _afterUploadSwitchTab,
+      ),
+      const ChatInboxScreen(),
+      const ConnectedProfileScreen(),
+    ];
+
+    return Scaffold(
+      backgroundColor: const Color(0xFF0A0E17),
+      body: IndexedStack(index: _selectedIndex, children: pages),
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _selectedIndex,
+        onTap: (index) {
+          setState(() {
+            if (index == 2) {
+              _createInitialType = CreateContentType.post;
+            }
+            _selectedIndex = index;
+          });
+        },
+        type: BottomNavigationBarType.fixed,
+        backgroundColor: const Color(0xFF101624),
+        selectedItemColor: const Color(0xFF00F5D4),
+        unselectedItemColor: Colors.white54,
+        showSelectedLabels: true,
+        showUnselectedLabels: true,
+        selectedFontSize: 11,
+        unselectedFontSize: 11,
+        items: const [
+          BottomNavigationBarItem(
+            icon: Icon(Icons.home_outlined),
+            activeIcon: Icon(Icons.home_rounded),
+            label: 'Home',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.video_library_outlined),
+            activeIcon: Icon(Icons.video_library_rounded),
+            label: 'Reels',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.add_box_outlined, size: 28),
+            activeIcon: Icon(Icons.add_box_rounded, size: 28),
+            label: 'Create',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.chat_bubble_outline_rounded),
+            activeIcon: Icon(Icons.chat_bubble_rounded),
+            label: 'Chat',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.person_outline_rounded),
+            activeIcon: Icon(Icons.person_rounded),
+            label: 'Profile',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------- FOLLOW BUTTON & FOLLOW LISTS ----------------
+class FollowActionButton extends StatefulWidget {
+  final String targetUserId;
+  final bool compact;
+
+  const FollowActionButton({
+    super.key,
+    required this.targetUserId,
+    this.compact = true,
+  });
+
+  @override
+  State<FollowActionButton> createState() => _FollowActionButtonState();
+}
+
+class _FollowActionButtonState extends State<FollowActionButton> {
+  bool _busy = false;
+
+  Future<void> _toggle(String uid, bool isFollowing) async {
+    if (_busy || uid.isEmpty) return;
+    setState(() => _busy = true);
+    try {
+      await FollowService.instance.toggleFollow(
+        currentUserId: uid,
+        targetUserId: widget.targetUserId,
+        currentlyFollowing: isFollowing,
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    if (widget.targetUserId.isEmpty || uid.isEmpty || widget.targetUserId == uid) {
+      return const SizedBox.shrink();
+    }
+
+    return StreamBuilder<DocumentSnapshot>>(
+      stream: FirebaseFirestore.instance.collection('users').doc(uid).snapshots(),
+      builder: (context, snap) {
+        final following = List<String>.from(snap.data?.data()?['following'] ?? []);
+        final isFollowing = following.contains(widget.targetUserId);
+        final pad = widget.compact
+            ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+            : const EdgeInsets.symmetric(horizontal: 14, vertical: 6);
+
+        return SizedBox(
+          height: widget.compact ? 28 : 34,
+          child: isFollowing
+              ? OutlinedButton(
+                  onPressed: _busy ? null : () => _toggle(uid, true),
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: Colors.white38),
+                    padding: pad,
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text(
+                    'Following',
+                    style: TextStyle(color: Colors.white70, fontSize: 11),
+                  ),
+                )
+              : ElevatedButton(
+                  onPressed: _busy ? null : () => _toggle(uid, false),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF00F5D4),
+                    foregroundColor: Colors.black,
+                    padding: pad,
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text(
+                    'Follow',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11),
+                  ),
+                ),
+        );
+      },
+    );
+  }
+}
+
+class FollowListsScreen extends StatelessWidget {
+  final String profileUserId;
+  final String profileUsername;
+  final int initialTabIndex;
+  final void Function(String userId)? onUserTap;
+
+  const FollowListsScreen({
+    super.key,
+    required this.profileUserId,
+    this.profileUsername = 'user',
+    this.initialTabIndex = 0,
+    this.onUserTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final currentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    final firestore = FirebaseFirestore.instance;
+
+    return DefaultTabController(
+      length: 2,
+      initialIndex: initialTabIndex.clamp(0, 1),
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text('@$profileUsername'),
+          bottom: const TabBar(
+            indicatorColor: Color(0xFF00F5D4),
+            labelColor: Color(0xFF00F5D4),
+            unselectedLabelColor: Colors.white54,
+            tabs: [
+              Tab(text: 'Followers'),
+              Tab(text: 'Following'),
+            ],
+          ),
+        ),
+        body: StreamBuilder<DocumentSnapshot>>(
+          stream: firestore.collection('users').doc(profileUserId).snapshots(),
+          builder: (context, profileSnap) {
+            final data = profileSnap.data?.data() ?? {};
+            final followers = List<String>.from(data['followers'] ?? []);
+            final following = List<String>.from(data['following'] ?? []);
+
+            return StreamBuilder<DocumentSnapshot>>(
+              stream: currentUid.isNotEmpty
+                  ? firestore.collection('users').doc(currentUid).snapshots()
+                  : null,
+              builder: (context, meSnap) {
+                final myFollowing =
+                    List<String>.from(meSnap.data?.data()?['following'] ?? []);
+                return TabBarView(
+                  children: [
+                    _UserIdList(
+                      ids: followers,
+                      currentUid: currentUid,
+                      myFollowing: myFollowing,
+                      emptyText: 'No followers yet.',
+                      onUserTap: onUserTap,
+                    ),
+                    _UserIdList(
+                      ids: following,
+                      currentUid: currentUid,
+                      myFollowing: myFollowing,
+                      emptyText: 'Not following anyone yet.',
+                      onUserTap: onUserTap,
+                    ),
+                  ],
+                );
+              },
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _UserIdList extends StatelessWidget {
+  final List<String> ids;
+  final String currentUid;
+  final List<String> myFollowing;
+  final String emptyText;
+  final void Function(String userId)? onUserTap;
+
+  const _UserIdList({
+    required this.ids,
+    required this.currentUid,
+    required this.myFollowing,
+    required this.emptyText,
+    this.onUserTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (ids.isEmpty) {
+      return Center(
+        child: Text(emptyText, style: const TextStyle(color: Colors.white54)),
+      );
+    }
+
+    return ListView.separated(
+      itemCount: ids.length,
+      separatorBuilder: (_, _) => const Divider(color: Colors.white10, height: 1),
+      itemBuilder: (context, i) {
+        final targetId = ids[i];
+        return StreamBuilder<DocumentSnapshot>>(
+          stream: FirebaseFirestore.instance
+              .collection('users')
+              .doc(targetId)
+              .snapshots(),
+          builder: (context, snap) {
+            final d = snap.data?.data() ?? {};
+            final username = (d['username'] as String?) ?? targetId;
+            final bio = (d['bio'] as String?) ?? '';
+            final photo = (d['photoUrl'] as String?) ?? '';
+            return ListTile(
+              onTap: () => onUserTap?.call(targetId),
+              leading: CircleAvatar(
+                backgroundColor: const Color(0xFF1C2333),
+                backgroundImage: photo.isNotEmpty ? NetworkImage(photo) : null,
+                child: photo.isEmpty
+                    ? Text(username.isNotEmpty ? username[0].toUpperCase() : 'U')
+                    : null,
+              ),
+              title: Text(
+                '@$username',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              subtitle: bio.isNotEmpty
+                  ? Text(bio, maxLines: 1, overflow: TextOverflow.ellipsis)
+                  : null,
+              trailing: targetId == currentUid
+                  ? null
+                  : FollowActionButton(targetUserId: targetId, compact: true),
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+// ---------------- USER SEARCH SCREEN ----------------
+class UserSearchScreen extends StatefulWidget {
+  final void Function(String userId)? onCreatorTap;
+
+  const UserSearchScreen({super.key, this.onCreatorTap});
+
+  @override
+  State<UserSearchScreen> createState() => _UserSearchScreenState();
+}
+
+class _UserSearchScreenState extends State<UserSearchScreen> {
+  final TextEditingController _controller = TextEditingController();
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final String _currentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+  Timer? _debounce;
+  String _query = '';
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _onChanged(String raw) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 250), () {
+      if (!mounted) return;
+      setState(() {
+        _query = raw.trim().toLowerCase().replaceFirst(RegExp(r'^@+'), '');
+      });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final stream = _query.isEmpty
+        ? _firestore
+            .collection('users')
+            .orderBy('followersCount', descending: true)
+            .limit(20)
+            .snapshots()
+        : _firestore
+            .collection('users')
+            .where('usernameLower', isGreaterThanOrEqualTo: _query)
+            .where('usernameLower', isLessThan: '$_query\uf8ff')
+            .limit(25)
+            .snapshots();
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Search Creators')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+            child: TextField(
+              controller: _controller,
+              onChanged: _onChanged,
+              style: const TextStyle(color: Colors.white),
+              decoration: InputDecoration(
+                hintText: 'Search username (max 14 chars)...',
+                prefixIcon: const Icon(Icons.search_rounded, color: Color(0xFF00F5D4)),
+                suffixIcon: _query.isNotEmpty
+                    ? IconButton(
+                        icon: const Icon(Icons.close_rounded),
+                        onPressed: () {
+                          _controller.clear();
+                          setState(() => _query = '');
+                        },
+                      )
+                    : null,
+                filled: true,
+                fillColor: const Color(0xFF141B2D),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>>(
+              stream: stream,
+              builder: (context, snap) {
+                if (snap.connectionState == ConnectionState.waiting) {
+                  return const Center(
+                    child: CircularProgressIndicator(color: Color(0xFF00F5D4)),
+                  );
+                }
+                final docs = snap.data?.docs ?? [];
+                if (docs.isEmpty) {
+                  return const Center(
+                    child: Text(
+                      'No creators found.',
+                      style: TextStyle(color: Colors.white54),
+                    ),
+                  );
+                }
+                return ListView.separated(
+                  itemCount: docs.length,
+                  separatorBuilder: (_, _) =>
+                      const Divider(color: Colors.white10, height: 1),
+                  itemBuilder: (context, i) {
+                    final doc = docs[i];
+                    final data = doc.data();
+                    final username = (data['username'] as String?) ?? doc.id;
+                    final bio = (data['bio'] as String?) ?? '';
+                    final photo = (data['photoUrl'] as String?) ?? '';
+
+                    return ListTile(
+                      onTap: () => widget.onCreatorTap?.call(doc.id),
+                      leading: CircleAvatar(
+                        backgroundColor: const Color(0xFF1C2333),
+                        backgroundImage:
+                            photo.isNotEmpty ? NetworkImage(photo) : null,
+                        child: photo.isEmpty
+                            ? Text(
+                                username.isNotEmpty ? username[0].toUpperCase() : 'U',
+                              )
+                            : null,
+                      ),
+                      title: Text(
+                        '@$username',
+                        style: const TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      subtitle: bio.isNotEmpty
+                          ? Text(bio, maxLines: 1, overflow: TextOverflow.ellipsis)
+                          : null,
+                      trailing: doc.id == _currentUid
+                          ? null
+                          : FollowActionButton(targetUserId: doc.id, compact: true),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------- COMMENTS SHEET & POST CARD ----------------
+class CommentsBottomSheet {
+  CommentsBottomSheet._();
+
+  static Future<void> show(
+    BuildContext context, {
+    required EngagementItemType type,
+    required String itemId,
+  }) {
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF121622),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (_) => _CommentsBody(type: type, itemId: itemId),
+    );
+  }
+}
+
+class _CommentsBody extends StatefulWidget {
+  final EngagementItemType type;
+  final String itemId;
+
+  const _CommentsBody({required this.type, required this.itemId});
+
+  @override
+  State<_CommentsBody> createState() => _CommentsBodyState();
+}
+
+class _CommentsBodyState extends State<_CommentsBody> {
+  final TextEditingController _ctrl = TextEditingController();
+  bool _posting = false;
+
+  String get _col => widget.type == EngagementItemType.reel ? 'reels' : 'posts';
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _send() async {
+    if (_posting) return;
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    setState(() => _posting = true);
+    try {
+      final err = await SocialEngagementService.instance.addComment(
+        type: widget.type,
+        itemId: widget.itemId,
+        userId: uid,
+        rawText: _ctrl.text,
+      );
+      if (!mounted) return;
+      if (err != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(err), backgroundColor: Colors.redAccent),
+        );
+      } else {
+        _ctrl.clear();
+      }
+    } finally {
+      if (mounted) setState(() => _posting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom,
+        left: 16,
+        right: 16,
+        top: 14,
+      ),
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.58,
+        child: Column(
+          children: [
+            Text(
+              widget.type == EngagementItemType.reel
+                  ? 'Reel Comments'
+                  : 'Post Comments',
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+            ),
+            const Divider(color: Colors.white12),
+            Expanded(
+              child: StreamBuilder<QuerySnapshot>>(
+                stream: FirebaseFirestore.instance
+                    .collection(_col)
+                    .doc(widget.itemId)
+                    .collection('comments')
+                    .orderBy('createdAt', descending: true)
+                    .snapshots(),
+                builder: (context, snap) {
+                  final docs = snap.data?.docs ?? [];
+                  if (docs.isEmpty) {
+                    return const Center(
+                      child: Text(
+                        'No comments yet.',
+                        style: TextStyle(color: Colors.white54),
+                      ),
+                    );
+                  }
+                  return ListView.builder(
+                    itemCount: docs.length,
+                    itemBuilder: (context, i) {
+                      final d = docs[i].data();
+                      return ListTile(
+                        title: Text(
+                          '@${d['username'] ?? 'user'}',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${d['text'] ?? ''}',
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _ctrl,
+                    maxLength: 300,
+                    style: const TextStyle(color: Colors.white),
+                    decoration: const InputDecoration(
+                      counterText: '',
+                      hintText: 'Add a comment...',
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: _posting ? null : _send,
+                  icon: const Icon(Icons.send_rounded, color: Color(0xFF00F5D4)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class PostFeedCard extends StatelessWidget {
+  final String postId;
+  final Map<String, dynamic> postData;
+
+  const PostFeedCard({super.key, required this.postId, required this.postData});
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    final creatorId = (postData['creatorId'] as String?) ?? '';
+    final creatorUsername = (postData['creatorUsername'] as String?) ?? 'creator';
+    final imageUrl = (postData['imageUrl'] as String?) ?? '';
+    final caption = (postData['caption'] as String?) ?? '';
+    final likes = List<dynamic>.from(postData['likes'] ?? []);
+    final commentsCount = postData['commentsCount'] ?? 0;
+    final isLiked = likes.contains(uid);
+
+    return Card(
+      color: const Color(0xFF101624),
+      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+            child: Row(
+              children: [
+                const CircleAvatar(
+                  radius: 16,
+                  backgroundColor: Color(0xFF1C2333),
+                  child: Icon(Icons.person, color: Color(0xFF00F5D4), size: 18),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '@$creatorUsername',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
+                FollowActionButton(targetUserId: creatorId, compact: true),
+              ],
+            ),
+          ),
+          if (imageUrl.isNotEmpty)
+            GestureDetector(
+              onDoubleTap: () => SocialEngagementService.instance.toggleLike(
+                type: EngagementItemType.post,
+                itemId: postId,
+                userId: uid,
+                currentLikes: likes,
+              ),
+              child: AspectRatio(
+                aspectRatio: 1,
+                child: Image.network(imageUrl, fit: BoxFit.cover),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+            child: Row(
+              children: [
+                InkWell(
+                  onTap: () => SocialEngagementService.instance.toggleLike(
+                    type: EngagementItemType.post,
+                    itemId: postId,
+                    userId: uid,
+                    currentLikes: likes,
+                  ),
+                  child: Icon(
+                    isLiked ? Icons.favorite : Icons.favorite_border,
+                    color: isLiked ? const Color(0xFFFF007F) : Colors.white,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text('${likes.length}'),
+                const SizedBox(width: 18),
+                InkWell(
+                  onTap: () => CommentsBottomSheet.show(
+                    context,
+                    type: EngagementItemType.post,
+                    itemId: postId,
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.chat_bubble_outline_rounded),
+                      const SizedBox(width: 6),
+                      Text('$commentsCount'),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (caption.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 14),
+              child: Text(
+                '@$creatorUsername $caption',
+                style: const TextStyle(color: Colors.white70),
+              ),
+            )
+          else
+            const SizedBox(height: 10),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------- STORIES BAR & VIEWER ----------------
+class StoriesBar extends StatelessWidget {
+  final VoidCallback? onAddStoryTap;
+
+  const StoriesBar({super.key, this.onAddStoryTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final cutoff = Timestamp.fromDate(
+      DateTime.now().subtract(const Duration(hours: 24)),
+    );
+
+    return SizedBox(
+      height: 104,
+      child: StreamBuilder<QuerySnapshot>>(
+        stream: FirebaseFirestore.instance
+            .collection('stories')
+            .where('createdAt', isGreaterThan: cutoff)
+            .orderBy('createdAt', descending: true)
+            .snapshots(),
+        builder: (context, snap) {
+          final docs = snap.data?.docs ?? [];
+          final grouped = <String, List>>{};
+          for (final d in docs) {
+            final map = Map<String, dynamic>.from(d.data());
+            final owner = (map['userId'] as String?) ?? 'unknown';
+            grouped.putIfAbsent(owner, () => []).add(map);
+          }
+          final owners = grouped.keys.toList();
+
+          return ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            itemCount: owners.length + 1,
+            itemBuilder: (context, idx) {
+              if (idx == 0) {
+                return GestureDetector(
+                  onTap: onAddStoryTap,
+                  child: const Padding(
+                    padding: EdgeInsets.only(right: 12),
+                    child: Column(
+                      children: [
+                        CircleAvatar(
+                          radius: 30,
+                          backgroundColor: Color(0xFF1C2333),
+                          child: Icon(Icons.add, color: Color(0xFF00F5D4)),
+                        ),
+                        SizedBox(height: 4),
+                        Text('Your Story', style: TextStyle(fontSize: 11)),
+                      ],
+                    ),
+                  ),
+                );
+              }
+              final ownerId = owners[idx - 1];
+              final list = grouped[ownerId]!;
+              final username = (list.first['username'] as String?) ?? 'creator';
+              final avatar = (list.first['userPhotoUrl'] as String?) ?? '';
+
+              return GestureDetector(
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => StoryViewerScreen(
+                        username: username,
+                        avatarUrl: avatar,
+                        stories: list,
+                      ),
+                    ),
+                  );
+                },
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 12),
+                  child: Column(
+                    children: [
+                      CircleAvatar(
+                        radius: 30,
+                        backgroundColor: const Color(0xFFFF007F),
+                        child: CircleAvatar(
+                          radius: 27,
+                          backgroundImage:
+                              avatar.isNotEmpty ? NetworkImage(avatar) : null,
+                          child: avatar.isEmpty
+                              ? Text(username[0].toUpperCase())
+                              : null,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SizedBox(
+                        width: 64,
+                        child: Text(
+                          username,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 11),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class StoryViewerScreen extends StatefulWidget {
+  final String username;
+  final String avatarUrl;
+  final List> stories;
+
+  const StoryViewerScreen({
+    super.key,
+    required this.username,
+    required this.avatarUrl,
+    required this.stories,
+  });
+
+  @override
+  State<StoryViewerScreen> createState() => _StoryViewerScreenState();
+}
+
+class _StoryViewerScreenState extends State<StoryViewerScreen> {
+  int _index = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final current = widget.stories[_index];
+    final imageUrl = (current['imageUrl'] as String?) ?? '';
+    final ownerId = (current['userId'] as String?) ?? '';
+
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: GestureDetector(
+        onTap: () {
+          if (_index + 1 < widget.stories.length) {
+            setState(() => _index++);
+          } else {
+            Navigator.pop(context);
+          }
+        },
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (imageUrl.isNotEmpty) Image.network(imageUrl, fit: BoxFit.contain),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(10),
+                child: Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 16,
+                      backgroundImage: widget.avatarUrl.isNotEmpty
+                          ? NetworkImage(widget.avatarUrl)
+                          : null,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      widget.username,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(width: 10),
+                    FollowActionButton(targetUserId: ownerId, compact: true),
+                    const Spacer(),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- REEL PLAYER TILE & REELS SCREEN ----------------
+class ReelPlayerTile extends StatefulWidget {
+  final String reelId;
+  final Map<String, dynamic> data;
+  final String currentUserId;
+  final bool isActive;
+
+  const ReelPlayerTile({
+    super.key,
+    required this.reelId,
+    required this.data,
+    required this.currentUserId,
+    required this.isActive,
+  });
+
+  @override
+  State<ReelPlayerTile> createState() => _ReelPlayerTileState();
+}
+
+class _ReelPlayerTileState extends State<ReelPlayerTile> {
+  VideoPlayerController? _controller;
+  bool _ready = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _initVideo();
+  }
+
+  @override
+  void didUpdateWidget(covariant ReelPlayerTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_ready && _controller != null) {
+      if (widget.isActive) {
+        _controller!.play();
+      } else {
+        _controller!.pause();
+      }
+    }
+  }
+
+  Future<void> _initVideo() async {
+    final url = (widget.data['videoUrl'] as String?) ?? '';
+    if (url.isEmpty) return;
+    final ctrl = VideoPlayerController.networkUrl(Uri.parse(url));
+    _controller = ctrl;
+    try {
+      await ctrl.initialize();
+      await ctrl.setLooping(true);
+      if (!mounted) return;
+      setState(() => _ready = true);
+      if (widget.isActive) await ctrl.play();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final likes = List<dynamic>.from(widget.data['likes'] ?? []);
+    final reposts = List<dynamic>.from(widget.data['reposts'] ?? []);
+    final commentsCount = widget.data['commentsCount'] ?? 0;
+    final isLiked = likes.contains(widget.currentUserId);
+    final isReposted = reposts.contains(widget.currentUserId);
+    final creatorId = (widget.data['creatorId'] as String?) ?? '';
+    final creator = (widget.data['creatorUsername'] as String?) ?? 'creator';
+    final caption = (widget.data['caption'] as String?) ?? '';
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (_ready && _controller != null)
+          Center(
+            child: AspectRatio(
+              aspectRatio: _controller!.value.aspectRatio > 0
+                  ? _controller!.value.aspectRatio
+                  : 9 / 16,
+              child: VideoPlayer(_controller!),
+            ),
+          )
+        else
+          const Center(
+            child: CircularProgressIndicator(color: Color(0xFF00F5D4)),
+          ),
+        Positioned(
+          right: 12,
+          bottom: 90,
+          child: Column(
+            children: [
+              IconButton(
+                onPressed: () => SocialEngagementService.instance.toggleLike(
+                  type: EngagementItemType.reel,
+                  itemId: widget.reelId,
+                  userId: widget.currentUserId,
+                  currentLikes: likes,
+                  category: widget.data['category'] as String?,
+                ),
+                icon: Icon(
+                  isLiked ? Icons.favorite : Icons.favorite_border,
+                  color: isLiked ? const Color(0xFFFF007F) : Colors.white,
+                  size: 30,
+                ),
+              ),
+              Text('${likes.length}'),
+              const SizedBox(height: 12),
+              IconButton(
+                onPressed: () => CommentsBottomSheet.show(
+                  context,
+                  type: EngagementItemType.reel,
+                  itemId: widget.reelId,
+                ),
+                icon: const Icon(Icons.chat_bubble_outline_rounded, size: 28),
+              ),
+              Text('$commentsCount'),
+              const SizedBox(height: 12),
+              IconButton(
+                onPressed: () => SocialEngagementService.instance.toggleRepost(
+                  reelId: widget.reelId,
+                  reelData: widget.data,
+                  userId: widget.currentUserId,
+                  currentReposts: reposts,
+                ),
+                icon: Icon(
+                  Icons.repeat_rounded,
+                  color: isReposted ? const Color(0xFF00F5D4) : Colors.white,
+                  size: 28,
+                ),
+              ),
+              Text('${reposts.length}'),
+            ],
+          ),
+        ),
+        Positioned(
+          left: 16,
+          right: 80,
+          bottom: 28,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Text(
+                    '@$creator',
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                  ),
+                  const SizedBox(width: 10),
+                  FollowActionButton(targetUserId: creatorId, compact: true),
+                ],
+              ),
+              if (caption.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(caption, style: const TextStyle(color: Colors.white70)),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class ReelsScreen extends StatefulWidget {
+  const ReelsScreen({super.key});
+
+  @override
+  State<ReelsScreen> createState() => _ReelsScreenState();
+}
+
+class _ReelsScreenState extends State<ReelsScreen> {
+  final PageController _pager = PageController();
+  int _activeIndex = 0;
+
+  @override
+  void dispose() {
+    _pager.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: StreamBuilder<QuerySnapshot>>(
+        stream: FirebaseFirestore.instance
+            .collection('reels')
+            .orderBy('createdAt', descending: true)
+            .limit(30)
+            .snapshots(),
+        builder: (context, snap) {
+          final docs = snap.data?.docs ?? [];
+          if (docs.isEmpty) {
+            return const Center(
+              child: Text(
+                'No reels available yet.',
+                style: TextStyle(color: Colors.white54),
+              ),
+            );
+          }
+          return PageView.builder(
+            controller: _pager,
+            scrollDirection: Axis.vertical,
+            itemCount: docs.length,
+            onPageChanged: (i) => setState(() => _activeIndex = i),
+            itemBuilder: (context, i) => ReelPlayerTile(
+              key: ValueKey<String>(docs[i].id),
+              reelId: docs[i].id,
+              data: docs[i].data(),
+              currentUserId: uid,
+              isActive: i == _activeIndex,
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+// ---------------- HOME SCREEN (STORIES + MINIMIZED REELS + POSTS) ----------------
+class HomeScreen extends StatefulWidget {
+  final VoidCallback? onAddStoryTap;
+  final void Function(String reelId, Map<String, dynamic> reelData)? onOpenFullReel;
+
+  const HomeScreen({super.key, this.onAddStoryTap, this.onOpenFullReel});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final String _uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+  int _postsLimit = 20;
+
+  void _openSearch() {
+    Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (ctx) => UserSearchScreen(
+          onCreatorTap: (creatorId) {
+            Navigator.push(
+              ctx,
+              MaterialPageRoute<void>(
+                builder: (_) => ConnectedProfileScreen(targetUserId: creatorId),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Row(
+          children: [
+            Icon(Icons.camera_enhance_rounded, color: Color(0xFF00F5D4)),
+            SizedBox(width: 8),
+            Text('InstaVission Pro', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.search_rounded, color: Color(0xFF00F5D4)),
+            onPressed: _openSearch,
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        color: const Color(0xFF00F5D4),
+        onRefresh: () async => setState(() => _postsLimit += 10),
+        child: CustomScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          slivers: [
+            SliverToBoxAdapter(
+              child: StoriesBar(onAddStoryTap: widget.onAddStoryTap),
+            ),
+            const SliverToBoxAdapter(
+              child: Divider(color: Colors.white12, height: 1),
+            ),
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(16, 14, 16, 8),
+                child: Text(
+                  'Minimized Reels',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: SizedBox(
+                height: 220,
+                child: StreamBuilder<QuerySnapshot>>(
+                  stream: _firestore
+                      .collection('reels')
+                      .orderBy('createdAt', descending: true)
+                      .limit(20)
+                      .snapshots(),
+                  builder: (context, snap) {
+                    final docs = snap.data?.docs ?? [];
+                    if (docs.isEmpty) {
+                      return const Center(
+                        child: Text(
+                          'No reels yet.',
+                          style: TextStyle(color: Colors.white54),
+                        ),
+                      );
+                    }
+                    return ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      itemCount: docs.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 12),
+                      itemBuilder: (context, i) {
+                        final d = docs[i].data();
+                        final likes = List<dynamic>.from(d['likes'] ?? []);
+                        return GestureDetector(
+                          onTap: () => widget.onOpenFullReel?.call(docs[i].id, d),
+                          child: Container(
+                            width: 140,
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF141B2D),
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                const Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Icon(
+                                      Icons.play_circle_fill,
+                                      color: Color(0xFF00F5D4),
+                                    ),
+                                    Icon(
+                                      Icons.open_in_full,
+                                      size: 14,
+                                      color: Colors.white54,
+                                    ),
+                                  ],
+                                ),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '@${d['creatorUsername'] ?? 'creator'}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 12,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${d['caption'] ?? ''}',
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Colors.white70,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      '${likes.length} likes',
+                                      style: const TextStyle(
+                                        color: Color(0xFF00F5D4),
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ),
+            const SliverToBoxAdapter(
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(16, 18, 16, 6),
+                child: Text(
+                  'Recent Posts',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                ),
+              ),
+            ),
+            StreamBuilder<QuerySnapshot>>(
+              stream: _firestore
+                  .collection('posts')
+                  .orderBy('createdAt', descending: true)
+                  .limit(_postsLimit)
+                  .snapshots(),
+              builder: (context, snap) {
+                final docs = snap.data?.docs ?? [];
+                if (docs.isEmpty) {
+                  return const SliverToBoxAdapter(
+                    child: Padding(
+                      padding: EdgeInsets.all(28),
+                      child: Center(
+                        child: Text(
+                          'No posts yet.',
+                          style: TextStyle(color: Colors.white54),
+                        ),
+                      ),
+                    ),
+                  );
+                }
+                return SliverList(
+                  delegate: SliverChildBuilderDelegate(
+                    (context, i) => PostFeedCard(
+                      key: ValueKey<String>(docs[i].id),
+                      postId: docs[i].id,
+                      postData: docs[i].data(),
+                    ),
+                    childCount: docs.length,
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- CREATE CONTENT SCREEN (POST / REEL / STORY) ----------------
+class CreateContentScreen extends StatefulWidget {
+  final CreateContentType initialType;
+  final VoidCallback? onUploadComplete;
+
+  const CreateContentScreen({
+    super.key,
+    this.initialType = CreateContentType.post,
+    this.onUploadComplete,
+  });
+
+  @override
+  State<CreateContentScreen> createState() => _CreateContentScreenState();
+}
+
+class _CreateContentScreenState extends State<CreateContentScreen> {
+  final ImagePicker _picker = ImagePicker();
+  final TextEditingController _captionCtrl = TextEditingController();
+  late CreateContentType _type;
+  File? _mediaFile;
+  bool _uploading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _type = widget.initialType;
+  }
+
+  @override
+  void dispose() {
+    _captionCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickMedia() async {
+    final isVideo = _type == CreateContentType.reel;
+    final picked = isVideo
+        ? await _picker.pickVideo(source: ImageSource.gallery)
+        : await _picker.pickImage(source: ImageSource.gallery, imageQuality: 85);
+    if (picked == null) return;
+    final file = File(picked.path);
+
+    if (!isVideo) {
+      final safe = await ModerationService.isImageSafeWithAI(file);
+      if (!safe && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('AI Safety blocked explicit media.'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+        return;
+      }
+    }
+    setState(() => _mediaFile = file);
+  }
+
+  Future<void> _publish() async {
+    if (_mediaFile == null || _uploading) return;
+    final textErr = ModerationService.validateText(
+      _captionCtrl.text,
+      maxLength: 220,
+      fieldName: 'caption',
+    );
+    if (textErr != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(textErr), backgroundColor: Colors.redAccent),
+      );
+      return;
+    }
+
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    setState(() => _uploading = true);
+
+    try {
+      String username = uid;
+      String photo = '';
+      final userDoc =
+          await FirebaseFirestore.instance.collection('users').doc(uid).get();
+      if (userDoc.exists) {
+        username = (userDoc.data()?['username'] as String?) ?? uid;
+        photo = (userDoc.data()?['photoUrl'] as String?) ?? '';
+      }
+
+      final folder = _type == CreateContentType.reel
+          ? 'reels'
+          : (_type == CreateContentType.story ? 'stories' : 'posts');
+      final ref = FirebaseStorage.instance
+          .ref()
+          .child('$folder/$uid/${DateTime.now().millisecondsSinceEpoch}');
+      await ref.putFile(_mediaFile!);
+      final url = await ref.getDownloadURL();
+
+      if (_type == CreateContentType.reel) {
+        await FirebaseFirestore.instance.collection('reels').add({
+          'creatorId': uid,
+          'creatorUsername': username,
+          'videoUrl': url,
+          'caption': _captionCtrl.text.trim(),
+          'category': 'General',
+          'likes': <String>[],
+          'reposts': <String>[],
+          'commentsCount': 0,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      } else if (_type == CreateContentType.story) {
+        await FirebaseFirestore.instance.collection('stories').add({
+          'userId': uid,
+          'username': username,
+          'userPhotoUrl': photo,
+          'imageUrl': url,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      } else {
+        await FirebaseFirestore.instance.collection('posts').add({
+          'creatorId': uid,
+          'creatorUsername': username,
+          'imageUrl': url,
+          'caption': _captionCtrl.text.trim(),
+          'likes': <String>[],
+          'commentsCount': 0,
+          'createdAt': FieldValue.serverTimestamp(),
+        });
+      }
+
+      if (!mounted) return;
+      _captionCtrl.clear();
+      setState(() => _mediaFile = null);
+      widget.onUploadComplete?.call();
+    } finally {
+      if (mounted) setState(() => _uploading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Create Content')),
+      body: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SegmentedButton<CreateContentType>(
+              segments: const [
+                ButtonSegment(value: CreateContentType.post, label: Text('Post')),
+                ButtonSegment(value: CreateContentType.reel, label: Text('Reel')),
+                ButtonSegment(value: CreateContentType.story, label: Text('Story')),
+              ],
+              selected: {_type},
+              onSelectionChanged: (s) => setState(() {
+                _type = s.first;
+                _mediaFile = null;
+              }),
+            ),
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: _uploading ? null : _pickMedia,
+              icon: const Icon(Icons.upload_file_rounded, color: Color(0xFF00F5D4)),
+              label: Text(
+                _mediaFile == null
+                    ? 'Select ${_type.name.toUpperCase()} Media'
+                    : 'Selected: ${_mediaFile!.path.split('/').last}',
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _captionCtrl,
+              maxLength: 220,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Caption (no abuse)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 16),
+            ElevatedButton(
+              onPressed: (_uploading || _mediaFile == null) ? null : _publish,
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF00F5D4),
+                foregroundColor: Colors.black,
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: Text(
+                _uploading ? 'Publishing...' : 'Publish',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- 1-ON-1 CHAT INBOX & ROOM ----------------
+class ChatInboxScreen extends StatelessWidget {
+  const ChatInboxScreen({super.key});
+
+  String _chatId(String a, String b) {
+    final pair = [a, b]..sort();
+    return '${pair[0]}_${pair[1]}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentUid = FirebaseAuth.instance.currentUser?.uid ?? '';
+    return Scaffold(
+      appBar: AppBar(title: const Text('Chats')),
+      body: StreamBuilder<QuerySnapshot>>(
+        stream: FirebaseFirestore.instance.collection('users').limit(40).snapshots(),
+        builder: (context, snap) {
+          final users = (snap.data?.docs ?? [])
+              .where((d) => d.id != currentUid)
+              .toList();
+          if (users.isEmpty) {
+            return const Center(
+              child: Text(
+                'No other users available for chat yet.',
+                style: TextStyle(color: Colors.white54),
+              ),
+            );
+          }
+          return ListView.builder(
+            itemCount: users.length,
+            itemBuilder: (context, i) {
+              final d = users[i].data();
+              final peerId = users[i].id;
+              final peerName = (d['username'] as String?) ?? peerId;
+              return ListTile(
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFF1C2333),
+                  child: Icon(Icons.person, color: Color(0xFF00F5D4)),
+                ),
+                title: Text('@$peerName'),
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => ChatRoomScreen(
+                        chatId: _chatId(currentUid.isEmpty ? 'guest' : currentUid, peerId),
+                        peerUsername: peerName,
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class ChatRoomScreen extends StatefulWidget {
+  final String chatId;
+  final String peerUsername;
+
+  const ChatRoomScreen({
+    super.key,
+    required this.chatId,
+    required this.peerUsername,
+  });
+
+  @override
+  State<ChatRoomScreen> createState() => _ChatRoomScreenState();
+}
+
+class _ChatRoomScreenState extends State<ChatRoomScreen> {
+  final TextEditingController _msgCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _msgCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _sendMsg() async {
+    final text = _msgCtrl.text.trim();
+    if (text.isEmpty) return;
+    final err = ModerationService.validateText(
+      text,
+      maxLength: 500,
+      fieldName: 'messages',
+    );
+    if (err != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(err), backgroundColor: Colors.redAccent),
+      );
+      return;
+    }
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    await FirebaseFirestore.instance
+        .collection('chats')
+        .doc(widget.chatId)
+        .collection('messages')
+        .add({
+      'senderId': uid,
+      'text': text,
+      'createdAt': FieldValue.serverTimestamp(),
+    });
+    _msgCtrl.clear();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    return Scaffold(
+      appBar: AppBar(title: Text('@${widget.peerUsername}')),
+      body: Column(
+        children: [
+          Expanded(
+            child: StreamBuilder<QuerySnapshot>>(
+              stream: FirebaseFirestore.instance
+                  .collection('chats')
+                  .doc(widget.chatId)
+                  .collection('messages')
+                  .orderBy('createdAt', descending: true)
+                  .snapshots(),
+              builder: (context, snap) {
+                final docs = snap.data?.docs ?? [];
+                return ListView.builder(
+                  reverse: true,
+                  padding: const EdgeInsets.all(12),
+                  itemCount: docs.length,
+                  itemBuilder: (context, i) {
+                    final m = docs[i].data();
+                    final mine = m['senderId'] == uid;
+                    return Align(
+                      alignment:
+                          mine ? Alignment.centerRight : Alignment.centerLeft,
+                      child: Container(
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: mine
+                              ? const Color(0xFF00F5D4)
+                              : const Color(0xFF141B2D),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Text(
+                          '${m['text'] ?? ''}',
+                          style: TextStyle(
+                            color: mine ? Colors.black : Colors.white,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _msgCtrl,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: const InputDecoration(hintText: 'Message...'),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: _sendMsg,
+                    icon: const Icon(Icons.send_rounded, color: Color(0xFF00F5D4)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------- EDIT PROFILE SCREEN ----------------
+class EditProfileScreen extends StatefulWidget {
+  final String initialBio;
+  final String initialPhotoUrl;
+
+  const EditProfileScreen({
+    super.key,
+    this.initialBio = '',
+    this.initialPhotoUrl = '',
+  });
+
+  @override
+  State<EditProfileScreen> createState() => _EditProfileScreenState();
+}
+
+class _EditProfileScreenState extends State<EditProfileScreen> {
+  late final TextEditingController _bioCtrl;
+  final ImagePicker _picker = ImagePicker();
+  File? _newPhoto;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _bioCtrl = TextEditingController(text: widget.initialBio);
+  }
+
+  @override
+  void dispose() {
+    _bioCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickPhoto() async {
+    if (Platform.isAndroid || Platform.isIOS) {
+      await [Permission.photos, Permission.storage].request();
+    }
+    final picked = await _picker.pickImage(
+      source: ImageSource.gallery,
+      imageQuality: 85,
+      maxWidth: 1080,
+    );
+    if (picked == null) return;
+    final file = File(picked.path);
+    final safe = await ModerationService.isImageSafeWithAI(file);
+    if (!safe && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('AI Safety blocked explicit profile image.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
+    setState(() => _newPhoto = file);
+  }
+
+  Future<void> _save() async {
+    final err = ModerationService.validateText(
+      _bioCtrl.text,
+      maxLength: 150,
+      fieldName: 'bio',
+    );
+    if (err != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(err), backgroundColor: Colors.redAccent),
+      );
+      return;
+    }
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    setState(() => _saving = true);
+    try {
+      String photoUrl = widget.initialPhotoUrl;
+      if (_newPhoto != null) {
+        final ref = FirebaseStorage.instance
+            .ref()
+            .child('avatars/$uid/profile.jpg');
+        await ref.putFile(_newPhoto!);
+        photoUrl = await ref.getDownloadURL();
+      }
+      await FirebaseFirestore.instance.collection('users').doc(uid).set({
+        'bio': _bioCtrl.text.trim(),
+        'photoUrl': photoUrl,
+        'updatedAt': FieldValue.serverTimestamp(),
+      }, SetOptions(merge: true));
+      if (!mounted) return;
+      Navigator.pop(context, true);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ImageProvider? provider;
+    if (_newPhoto != null) {
+      provider = FileImage(_newPhoto!);
+    } else if (widget.initialPhotoUrl.isNotEmpty) {
+      provider = NetworkImage(widget.initialPhotoUrl);
+    }
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Edit Profile'),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : _save,
+            child: const Text(
+              'Save',
+              style: TextStyle(color: Color(0xFF00F5D4), fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+      body: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          children: [
+            CircleAvatar(
+              radius: 50,
+              backgroundColor: const Color(0xFF1C2333),
+              backgroundImage: provider,
+              child: provider == null
+                  ? const Icon(Icons.person, size: 48, color: Color(0xFF00F5D4))
+                  : null,
+            ),
+            TextButton.icon(
+              onPressed: _saving ? null : _pickPhoto,
+              icon: const Icon(Icons.photo_library_outlined, color: Color(0xFF00F5D4)),
+              label: const Text(
+                'Choose from Gallery',
+                style: TextStyle(color: Color(0xFF00F5D4)),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _bioCtrl,
+              maxLines: 3,
+              maxLength: 150,
+              style: const TextStyle(color: Colors.white),
+              decoration: const InputDecoration(
+                labelText: 'Bio (no abuse)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------- FULL-SCREEN VIEWERS & CONNECTED PROFILE ----------------
+class PostDetailPagerScreen extends StatefulWidget {
+  final List> postEntries;
+  final int initialIndex;
+  final String title;
+
+  const PostDetailPagerScreen({
+    super.key,
+    required this.postEntries,
+    this.initialIndex = 0,
+    this.title = 'Posts',
+  });
+
+  @override
+  State<PostDetailPagerScreen> createState() => _PostDetailPagerScreenState();
+}
+
+class _PostDetailPagerScreenState extends State<PostDetailPagerScreen> {
+  late final PageController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    final maxIdx =
+        widget.postEntries.isEmpty ? 0 : widget.postEntries.length - 1;
+    _ctrl = PageController(initialPage: widget.initialIndex.clamp(0, maxIdx));
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.title)),
+      body: PageView.builder(
+        controller: _ctrl,
+        itemCount: widget.postEntries.length,
+        itemBuilder: (context, i) {
+          final entry = widget.postEntries[i];
+          final postId =
+              (entry['postId'] as String?) ?? (entry['docId'] as String?) ?? '';
+          return StreamBuilder<DocumentSnapshot>>(
+            stream: postId.isNotEmpty
+                ? FirebaseFirestore.instance
+                    .collection('posts')
+                    .doc(postId)
+                    .snapshots()
+                : null,
+            builder: (context, snap) {
+              final merged = <String, dynamic>{
+                ...entry,
+                if (snap.data?.data() != null) ...snap.data!.data()!,
+              };
+              return Center(
+                child: SingleChildScrollView(
+                  child: PostFeedCard(postId: postId, postData: merged),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class ProfileReelsPagerScreen extends StatefulWidget {
+  final List> reelEntries;
+  final int initialIndex;
+  final String title;
+
+  const ProfileReelsPagerScreen({
+    super.key,
+    required this.reelEntries,
+    this.initialIndex = 0,
+    this.title = 'Reels',
+  });
+
+  @override
+  State<ProfileReelsPagerScreen> createState() => _ProfileReelsPagerScreenState();
+}
+
+class _ProfileReelsPagerScreenState extends State<ProfileReelsPagerScreen> {
+  late final PageController _ctrl;
+  late int _activeIndex;
+
+  @override
+  void initState() {
+    super.initState();
+    final maxIdx =
+        widget.reelEntries.isEmpty ? 0 : widget.reelEntries.length - 1;
+    _activeIndex = widget.initialIndex.clamp(0, maxIdx);
+    _ctrl = PageController(initialPage: _activeIndex);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final uid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          PageView.builder(
+            controller: _ctrl,
+            scrollDirection: Axis.vertical,
+            itemCount: widget.reelEntries.length,
+            onPageChanged: (i) => setState(() => _activeIndex = i),
+            itemBuilder: (context, i) {
+              final entry = widget.reelEntries[i];
+              final reelId =
+                  (entry['reelId'] as String?) ?? (entry['docId'] as String?) ?? '';
+              return StreamBuilder<DocumentSnapshot>>(
+                stream: reelId.isNotEmpty
+                    ? FirebaseFirestore.instance
+                        .collection('reels')
+                        .doc(reelId)
+                        .snapshots()
+                    : null,
+                builder: (context, snap) {
+                  final merged = <String, dynamic>{
+                    ...entry,
+                    if (snap.data?.data() != null) ...snap.data!.data()!,
+                  };
+                  return ReelPlayerTile(
+                    reelId: reelId,
+                    data: merged,
+                    currentUserId: uid,
+                    isActive: i == _activeIndex,
+                  );
+                },
+              );
+            },
+          ),
+          SafeArea(
+            child: IconButton(
+              icon: const Icon(Icons.arrow_back_ios_new_rounded, color: Colors.white),
+              onPressed: () => Navigator.pop(context),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ConnectedProfileScreen extends StatelessWidget {
+  final String? targetUserId;
+
+  const ConnectedProfileScreen({super.key, this.targetUserId});
+
+  List> _mapDocs(
+    List<QueryDocumentSnapshot>> docs, {
+    required String idField,
+  }) {
+    return docs.map((d) {
+      final m = Map<String, dynamic>.from(d.data());
+      m['docId'] = d.id;
+      m[idField] ??= d.id;
+      return m;
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final currentUid = FirebaseAuth.instance.currentUser?.uid ?? 'guest_user';
+    final profileUid = targetUserId ?? currentUid;
+    final firestore = FirebaseFirestore.instance;
+    final isOwn = profileUid == currentUid;
+
+    return DefaultTabController(
+      length: 3,
+      child: Scaffold(
+        appBar: AppBar(
+          title: StreamBuilder<DocumentSnapshot>>(
+            stream: firestore.collection('users').doc(profileUid).snapshots(),
+            builder: (context, snap) {
+              final username =
+                  (snap.data?.data()?['username'] as String?) ?? 'instavission_user';
+              return Text('@$username');
+            },
+          ),
+          actions: [
+            if (isOwn)
+              IconButton(
+                icon: const Icon(Icons.logout_rounded),
+                onPressed: () async {
+                  await FirebaseAuth.instance.signOut();
+                  if (!context.mounted) return;
+                  Navigator.pushNamedAndRemoveUntil(context, '/auth', (_) => false);
+                },
+              ),
+          ],
+        ),
+        body: StreamBuilder<DocumentSnapshot>>(
+          stream: firestore.collection('users').doc(profileUid).snapshots(),
+          builder: (context, userSnap) {
+            final userData = userSnap.data?.data() ?? {};
+            final username =
+                (userData['username'] as String?) ?? 'instavission_user';
+            final bio = (userData['bio'] as String?) ?? '';
+            final photo = (userData['photoUrl'] as String?) ?? '';
+            final followersCount = userData['followersCount'] ?? 0;
+            final followingCount = userData['followingCount'] ?? 0;
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      CircleAvatar(
+                        radius: 36,
+                        backgroundColor: const Color(0xFF1C2333),
+                        backgroundImage:
+                            photo.isNotEmpty ? NetworkImage(photo) : null,
+                        child: photo.isEmpty
+                            ? const Icon(Icons.person, size: 36, color: Color(0xFF00F5D4))
+                            : null,
+                      ),
+                      InkWell(
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => FollowListsScreen(
+                              profileUserId: profileUid,
+                              profileUsername: username,
+                              initialTabIndex: 0,
+                              onUserTap: (uid) => Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      ConnectedProfileScreen(targetUserId: uid),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        child: Column(
+                          children: [
+                            Text(
+                              '$followersCount',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 17,
+                              ),
+                            ),
+                            const Text(
+                              'Followers',
+                              style: TextStyle(color: Colors.white60, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                      InkWell(
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute<void>(
+                            builder: (_) => FollowListsScreen(
+                              profileUserId: profileUid,
+                              profileUsername: username,
+                              initialTabIndex: 1,
+                              onUserTap: (uid) => Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      ConnectedProfileScreen(targetUserId: uid),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        child: Column(
+                          children: [
+                            Text(
+                              '$followingCount',
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 17,
+                              ),
+                            ),
+                            const Text(
+                              'Following',
+                              style: TextStyle(color: Colors.white60, fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: Text(
+                    bio.isEmpty ? 'InstaVission Pro Creator' : bio,
+                    style: const TextStyle(color: Colors.white70),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+                  child: isOwn
+                      ? OutlinedButton.icon(
+                          onPressed: () => Navigator.push(
+                            context,
+                            MaterialPageRoute<bool>(
+                              builder: (_) => EditProfileScreen(
+                                initialBio: bio,
+                                initialPhotoUrl: photo,
+                              ),
+                            ),
+                          ),
+                          icon: const Icon(
+                            Icons.edit_outlined,
+                            size: 16,
+                            color: Color(0xFF00F5D4),
+                          ),
+                          label: const Text('Edit Profile'),
+                        )
+                      : FollowActionButton(targetUserId: profileUid, compact: false),
+                ),
+                const TabBar(
+                  indicatorColor: Color(0xFF00F5D4),
+                  labelColor: Color(0xFF00F5D4),
+                  unselectedLabelColor: Colors.white54,
+                  tabs: [
+                    Tab(icon: Icon(Icons.grid_on_rounded), text: 'Posts'),
+                    Tab(icon: Icon(Icons.movie_creation_outlined), text: 'Reels'),
+                    Tab(icon: Icon(Icons.repeat_rounded), text: 'Reposts'),
+                  ],
+                ),
+                Expanded(
+                  child: TabBarView(
+                    children: [
+                      // Posts Tab
+                      StreamBuilder<QuerySnapshot>>(
+                        stream: firestore
+                            .collection('posts')
+                            .where('creatorId', isEqualTo: profileUid)
+                            .orderBy('createdAt', descending: true)
+                            .snapshots(),
+                        builder: (context, snap) {
+                          final entries = _mapDocs(
+                            snap.data?.docs ?? [],
+                            idField: 'postId',
+                          );
+                          if (entries.isEmpty) {
+                            return const Center(
+                              child: Text(
+                                'No posts yet.',
+                                style: TextStyle(color: Colors.white54),
+                              ),
+                            );
+                          }
+                          return GridView.builder(
+                            padding: const EdgeInsets.all(4),
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 3,
+                              crossAxisSpacing: 4,
+                              mainAxisSpacing: 4,
+                            ),
+                            itemCount: entries.length,
+                            itemBuilder: (context, i) {
+                              final url =
+                                  (entries[i]['imageUrl'] as String?) ?? '';
+                              return GestureDetector(
+                                onTap: () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => PostDetailPagerScreen(
+                                      postEntries: entries,
+                                      initialIndex: i,
+                                    ),
+                                  ),
+                                ),
+                                child: url.isNotEmpty
+                                    ? Image.network(url, fit: BoxFit.cover)
+                                    : Container(color: const Color(0xFF141B2D)),
+                              );
+                            },
+                          );
+                        },
+                      ),
+
+                      // Reels Tab
+                      StreamBuilder<QuerySnapshot>>(
+                        stream: firestore
+                            .collection('reels')
+                            .where('creatorId', isEqualTo: profileUid)
+                            .orderBy('createdAt', descending: true)
+                            .snapshots(),
+                        builder: (context, snap) {
+                          final entries = _mapDocs(
+                            snap.data?.docs ?? [],
+                            idField: 'reelId',
+                          );
+                          if (entries.isEmpty) {
+                            return const Center(
+                              child: Text(
+                                'No reels yet.',
+                                style: TextStyle(color: Colors.white54),
+                              ),
+                            );
+                          }
+                          return GridView.builder(
+                            padding: const EdgeInsets.all(4),
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 3,
+                              crossAxisSpacing: 4,
+                              mainAxisSpacing: 4,
+                              childAspectRatio: 0.72,
+                            ),
+                            itemCount: entries.length,
+                            itemBuilder: (context, i) => GestureDetector(
+                              onTap: () => Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) => ProfileReelsPagerScreen(
+                                    reelEntries: entries,
+                                    initialIndex: i,
+                                  ),
+                                ),
+                              ),
+                              child: Container(
+                                color: const Color(0xFF141B2D),
+                                padding: const EdgeInsets.all(8),
+                                alignment: Alignment.bottomLeft,
+                                child: Text(
+                                  '${entries[i]['caption'] ?? 'Reel'}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+
+                      // Reposts Tab
+                      StreamBuilder<QuerySnapshot>>(
+                        stream: firestore
+                            .collection('users')
+                            .doc(profileUid)
+                            .collection('reposts')
+                            .orderBy('repostedAt', descending: true)
+                            .snapshots(),
+                        builder: (context, snap) {
+                          final entries = _mapDocs(
+                            snap.data?.docs ?? [],
+                            idField: 'reelId',
+                          );
+                          if (entries.isEmpty) {
+                            return const Center(
+                              child: Text(
+                                'No reposts yet.',
+                                style: TextStyle(color: Colors.white54),
+                              ),
+                            );
+                          }
+                          return GridView.builder(
+                            padding: const EdgeInsets.all(4),
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                              crossAxisCount: 3,
+                              crossAxisSpacing: 4,
+                              mainAxisSpacing: 4,
+                              childAspectRatio: 0.72,
+                            ),
+                            itemCount: entries.length,
+                            itemBuilder: (context, i) => GestureDetector(
+                              onTap: () => Navigator.push(
+                                context,
+                                MaterialPageRoute<void>(
+                                  builder: (_) => ProfileReelsPagerScreen(
+                                    reelEntries: entries,
+                                    initialIndex: i,
+                                    title: 'Reposted Reels',
+                                  ),
+                                ),
+                              ),
+                              child: Container(
+                                color: const Color(0xFF182238),
+                                padding: const EdgeInsets.all(8),
+                                alignment: Alignment.bottomLeft,
+                                child: Text(
+                                  '@${entries[i]['creatorUsername'] ?? 'creator'}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}

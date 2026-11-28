@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">InstaVission Pro</string>
+    <string name="tagline_creative_hub">Creative Reels • Stories • Chat</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="sign_in_subtitle">Join the family-friendly creator community</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_reels">Reels</string>
+    <string name="nav_create">Create</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_profile">Profile</string>
+    <string name="section_minimized_reels">Minimized Reels</string>
+    <string name="section_recent_posts">Recent Posts</string>
+    <string name="search_creators_title">Search Creators</string>
+    <string name="edit_profile_title">Edit Profile</string>
+    <string name="create_content_title">Create Content</string>
+    <string name="chats_title">Chats</string>
+</resources>

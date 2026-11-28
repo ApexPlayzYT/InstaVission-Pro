@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer rounded camera/reel frame strictly inside 66dp safe zone (21..87) -->
+    <path
+        android:pathData="M34,26 L74,26 C78.42,26 82,29.58 82,34 L82,74 C82,78.42 78.42,82 74,82 L34,82 C29.58,82 26,78.42 26,74 L26,34 C26,29.58 29.58,26 34,26 Z"
+        android:strokeWidth="5.5">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="82"
+                android:endY="82"
+                android:startX="26"
+                android:startY="26"
+                android:type="linear">
+                <item
+                    android:color="#00F5D4"
+                    android:offset="0.0" />
+                <item
+                    android:color="#3A86FF"
+                    android:offset="0.5" />
+                <item
+                    android:color="#FF007F"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Inner aperture ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,40 A14,14 0 1,1 53.99,40 Z"
+        android:strokeColor="#00F5D4"
+        android:strokeWidth="4.5" />
+    <!-- Center play/lens spark -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50,47.5 L62,54 L50,60.5 Z" />
+    <!-- Flash/spark dot -->
+    <path
+        android:fillColor="#FF007F"
+        android:pathData="M71,37 A3,3 0 1,1 70.99,37 Z" />
+</vector>
